@@ -68,7 +68,7 @@ data class AppSettings(
     val preferredSubtitleLang: String = "",
     val lastChannelKey: String = "",
     val autoNextEpisode: Boolean = true,
-    /** Software (FFmpeg) audio + PCM output: enabled automatically after an audio decoder failure. */
+    /** Manual preference only. Automatic fallback belongs to the current playback. */
     val compatAudio: Boolean = false,
     val autoUpdateCheck: Boolean = true,
     val subtitleStyle: SubtitleStyle = SubtitleStyle(),

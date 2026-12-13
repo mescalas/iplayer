@@ -46,7 +46,18 @@ data class NowPlaying(
     val title: String,
     val isLive: Boolean,
     val key: String,
-)
+    val audioFallback: Boolean = false,
+    val softwareVideo: Boolean = false,
+) {
+    // Retries keep the current item's decoder choices. A new play request starts from the user's settings.
+    internal fun withDecoderFallback(trackType: Int, manualAudio: Boolean, uhdOrHdr: Boolean): NowPlaying? =
+        when {
+            trackType == C.TRACK_TYPE_AUDIO ->
+                if (manualAudio || audioFallback) null else copy(audioFallback = true)
+            !softwareVideo && !uhdOrHdr -> copy(softwareVideo = true)
+            else -> null
+        }
+}
 
 /**
  * Owns a single ExoPlayer instance shared by the live preview and the full-screen player,
@@ -79,8 +90,8 @@ class PlayerManager(private val context: Context, private val settings: Settings
     private var currentUserAgent: String? = null
     private var wasPlayingBeforeStop = false
 
-    /** Session-only fallback to software video decoders after a hardware decoder failure. */
-    private var softwareVideo = false
+    private val softwareVideo get() = _nowPlaying.value?.softwareVideo == true
+    private val compatAudio get() = settings.value.compatAudio || _nowPlaying.value?.audioFallback == true
 
     private val _playerFlow = MutableStateFlow<ExoPlayer?>(null)
     /** Emits the current player instance (it is rebuilt when decoding settings change). */
@@ -108,12 +119,12 @@ class PlayerManager(private val context: Context, private val settings: Settings
 
     private fun signature(): String {
         val s = settings.value
-        return "${s.bufferMode}|${s.audioDecoder}|${s.tunneling}|${s.compatAudio}|$softwareVideo"
+        return "${s.bufferMode}|${s.audioDecoder}|${s.tunneling}|$compatAudio|$softwareVideo"
     }
 
     private fun build(): ExoPlayer {
         val s = settings.value
-        val compatAudio = s.compatAudio
+        val compatAudio = this.compatAudio
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -358,24 +369,14 @@ class PlayerManager(private val context: Context, private val settings: Settings
      */
     private fun tryCompatibilityFallback(e: PlaybackException, np: NowPlaying): Boolean {
         val type = failedTrackType(e)
-        val s = settings.value
-        when {
-            // Only an audio failure may switch the (saved) audio compatibility mode: a 4K video error used to
-            // turn it on for good, and every later title then lost Dolby passthrough.
-            type == C.TRACK_TYPE_AUDIO && !s.compatAudio -> {
-                settings.update { it.copy(compatAudio = true) }
-                _notice.value = "Mode audio compatible activé"
-            }
-            type != C.TRACK_TYPE_AUDIO && !softwareVideo && !isUhdOrHdr(e) -> {
-                softwareVideo = true
-                _notice.value = "Décodage vidéo logiciel activé"
-            }
-            else -> return false
-        }
+        val fallback = np.withDecoderFallback(type, settings.value.compatAudio, isUhdOrHdr(e)) ?: return false
         val position = exo?.currentPosition ?: 0L
-        scope.launch {
+        retryJob?.cancel()
+        retryJob = scope.launch {
             delay(150) // never rebuild the player from inside its own callback
-            play(np.url, np.title, np.key, np.isLive, currentUserAgent, if (np.isLive) 0 else position, keepSoftwareVideo = true)
+            _notice.value = if (type == C.TRACK_TYPE_AUDIO) "Mode audio compatible pour cette lecture"
+                else "Décodage vidéo logiciel activé"
+            start(fallback, if (np.isLive) 0 else position)
         }
         return true
     }
@@ -450,24 +451,26 @@ class PlayerManager(private val context: Context, private val settings: Settings
         isLive: Boolean,
         userAgent: String?,
         startPositionMs: Long = 0,
-        keepSoftwareVideo: Boolean = false,
     ) {
-        if (!keepSoftwareVideo) softwareVideo = false
-        val ua = userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
-        currentUserAgent = ua
-        val p = player
-        httpFactory.setUserAgent(ua)
-        loadControl?.newItem(isLive)
+        currentUserAgent = userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
+        _notice.value = null
+        start(NowPlaying(url, title, isLive, key), startPositionMs)
+    }
+
+    private fun start(item: NowPlaying, startPositionMs: Long) {
         retryJob?.cancel()
+        _nowPlaying.value = item
+        val p = player
+        httpFactory.setUserAgent(currentUserAgent ?: DEFAULT_USER_AGENT)
+        loadControl?.newItem(item.isLive)
         retryCount = 0
         busyRetries = 0
         _reconnectMessage.value = null
         triedHlsFallback = false
         _error.value = null
         _reconnecting.value = false
-        _nowPlaying.value = NowPlaying(url, title, isLive, key)
-        val item = buildItem(url, title, inferMime(url))
-        if (isLive || startPositionMs <= 0) p.setMediaItem(item) else p.setMediaItem(item, startPositionMs)
+        val media = buildItem(item.url, item.title, inferMime(item.url))
+        if (item.isLive || startPositionMs <= 0) p.setMediaItem(media) else p.setMediaItem(media, startPositionMs)
         p.prepare()
         p.playWhenReady = true
     }
@@ -477,7 +480,7 @@ class PlayerManager(private val context: Context, private val settings: Settings
     fun retry() {
         val np = _nowPlaying.value ?: return
         val p = exo ?: return
-        play(np.url, np.title, np.key, np.isLive, currentUserAgent, if (np.isLive) 0 else p.currentPosition, keepSoftwareVideo = true)
+        start(np, if (np.isLive) 0 else p.currentPosition)
     }
 
     fun stop() {

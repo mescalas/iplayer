@@ -256,7 +256,7 @@ fun SettingsScreen() {
             cycleRow("decoder", "Décodage audio", Icons.Rounded.Memory, s.audioDecoder.label, "FFmpeg lit AC3, E-AC3, DTS et TrueHD sur tous les appareils.", ::ill) { d ->
                 update { it.copy(audioDecoder = it.audioDecoder.cycle(d)) }
             }
-            toggleRow("compat", "Mode audio compatible", Icons.Rounded.GraphicEq, s.compatAudio, "Son décodé par l'application (Dolby, DTS…). S'active seul en cas d'erreur de codec.", ::ill) { update { it.copy(compatAudio = !it.compatAudio) } }
+            toggleRow("compat", "Mode audio compatible", Icons.Rounded.GraphicEq, s.compatAudio, "Force le décodage audio par l’application pour tous les contenus. Si désactivé, le lecteur peut l’utiliser temporairement en cas d’erreur.", ::ill) { update { it.copy(compatAudio = !it.compatAudio) } }
             cycleRow("format", "Format des flux en direct", Icons.Rounded.LiveTv, s.liveFormat.label, "Comptes Xtream : MPEG-TS est généralement le plus rapide.", ::ill) { d ->
                 update { it.copy(liveFormat = it.liveFormat.cycle(d)) }
             }
