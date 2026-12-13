@@ -81,6 +81,20 @@ class SettingsStore(context: Context) {
     val flow: StateFlow<AppSettings> = state.asStateFlow()
     val value: AppSettings get() = state.value
 
+    // Keep retries across process restarts without changing the last successful sync shown in Settings.
+    internal fun lastAttempt(id: Long, policy: RefreshPolicy): Long =
+        prefs.getLong("syncAttempt.$id.$policy", 0L)
+
+    internal fun recordAttempt(id: Long, policy: RefreshPolicy) {
+        prefs.edit().putLong("syncAttempt.$id.$policy", System.currentTimeMillis()).apply()
+    }
+
+    internal fun clearAttempts(id: Long) {
+        val editor = prefs.edit()
+        RefreshPolicy.entries.forEach { editor.remove("syncAttempt.$id.$it") }
+        editor.apply()
+    }
+
     private fun load(): AppSettings {
         val d = AppSettings()
         return AppSettings(

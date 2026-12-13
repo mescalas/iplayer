@@ -120,6 +120,7 @@ class Repository(
             db.playlists().delete(id)
         }
         clientCache.remove(id)
+        settings.clearAttempts(id)
         if (settings.value.activePlaylistId == id) {
             val next = db.playlists().all().firstOrNull()?.id ?: 0
             settings.update { it.copy(activePlaylistId = next) }
@@ -130,10 +131,23 @@ class Repository(
 
     fun refreshIfStale() {
         scope.launch {
-            val p = activePlaylist.value ?: db.playlists().all().firstOrNull() ?: return@launch
-            val now = System.currentTimeMillis()
-            if (now - p.lastSync > 24 * 3600_000L) sync(p.id)
-            else if (now - p.lastEpgSync > 12 * 3600_000L) syncEpg(p.id)
+            // Check the persisted dates under the same lock as the import. Never queue another
+            // automatic import behind one already in progress.
+            if (!syncMutex.tryLock()) return@launch
+            try {
+                val p = db.playlists().get(settings.value.activePlaylistId)
+                    ?: db.playlists().all().firstOrNull() ?: return@launch
+                val now = System.currentTimeMillis()
+                val catalog = RefreshPolicy.CATALOG
+                val guide = RefreshPolicy.GUIDE
+                if (catalog.due(now, p.lastSync, settings.lastAttempt(p.id, catalog))) {
+                    syncCatalogLocked(p)
+                } else if (guide.due(now, p.lastEpgSync, settings.lastAttempt(p.id, guide))) {
+                    syncEpgLocked(p)
+                }
+            } finally {
+                syncMutex.unlock()
+            }
         }
     }
 
@@ -144,15 +158,21 @@ class Repository(
     suspend fun sync(id: Long): Boolean = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             val p = db.playlists().get(id) ?: return@withLock false
-            try {
-                if (p.isXtream) syncXtream(p) else syncM3u(p)
-                _sync.value = SyncState.Idle
-            } catch (e: Throwable) {
-                _sync.value = SyncState.Failed(id, e.message ?: e.javaClass.simpleName)
-                return@withLock false
-            }
-            true
-        }.also { ok -> if (ok) scope.launch { syncEpg(id) } }
+            syncCatalogLocked(p)
+        }
+    }
+
+    private suspend fun syncCatalogLocked(p: PlaylistEntity): Boolean {
+        settings.recordAttempt(p.id, RefreshPolicy.CATALOG)
+        try {
+            if (p.isXtream) syncXtream(p) else syncM3u(p)
+            _sync.value = SyncState.Idle
+        } catch (e: Throwable) {
+            _sync.value = SyncState.Failed(p.id, e.message ?: e.javaClass.simpleName)
+            return false
+        }
+        scope.launch { syncEpg(p.id) }
+        return true
     }
 
     private fun progress(id: Long, msg: String) {
@@ -336,17 +356,23 @@ class Repository(
     suspend fun syncEpg(id: Long) = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             val p = db.playlists().get(id) ?: return@withLock
-            val url = p.epgUrl.ifBlank { if (p.isXtream) xtream(p).epgUrl() else p.detectedEpgUrl }
-            if (url.isBlank()) return@withLock
-            progress(id, "Mise à jour du guide TV…")
-            try {
-                importEpg(p, url)
-                db.playlists().get(id)?.let { db.playlists().update(it.copy(lastEpgSync = System.currentTimeMillis())) }
-                _sync.value = SyncState.Idle
-                _epgVersion.value++
-            } catch (e: Throwable) {
-                _sync.value = SyncState.Failed(id, "Guide TV : " + (e.message ?: e.javaClass.simpleName))
-            }
+            syncEpgLocked(p)
+        }
+    }
+
+    private suspend fun syncEpgLocked(p: PlaylistEntity) {
+        val id = p.id
+        val url = p.epgUrl.ifBlank { if (p.isXtream) xtream(p).epgUrl() else p.detectedEpgUrl }
+        if (url.isBlank()) return
+        settings.recordAttempt(id, RefreshPolicy.GUIDE)
+        progress(id, "Mise à jour du guide TV…")
+        try {
+            importEpg(p, url)
+            db.playlists().get(id)?.let { db.playlists().update(it.copy(lastEpgSync = System.currentTimeMillis())) }
+            _sync.value = SyncState.Idle
+            _epgVersion.value++
+        } catch (e: Throwable) {
+            _sync.value = SyncState.Failed(id, "Guide TV : " + (e.message ?: e.javaClass.simpleName))
         }
     }
 
